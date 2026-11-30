@@ -1,91 +1,85 @@
 # Architecture & Engineering Decisions
 
-This document records the key technical decisions for the Bulk Shipment
-Enrichment Engine, distinguishing what is **implemented in Phase 1** from what
-is **planned for future phases**.
-
-## 1. Why PostgreSQL Was Selected
-
-- **Implemented (Phase 1)**: PostgreSQL 16 (`postgres:16-alpine`) is provisioned
-  with a named Docker volume (`postgres_data`), health checks (`pg_isready`),
-  SQLAlchemy 2.0, and Alembic migration scaffolding.
-- **Rationale**: PostgreSQL provides ACID transactions, durable storage across
-  container restarts, strong indexing, and row-level locking
-  (`SELECT ... FOR UPDATE SKIP LOCKED`), which will be essential for reliable
-  state tracking and crash recovery in later phases.
-
-## 2. Why FastAPI Was Selected
-
-- **Implemented (Phase 1)**: FastAPI serves the health endpoints (`/health`,
-  `/health/db`, `/health/parcelo`) with Pydantic-based configuration
-  (`pydantic-settings`) and clean dependency injection for database sessions.
-- **Rationale**: FastAPI offers low memory overhead (important for keeping
-  backend RSS under 256 MB during the 10,000-row workload), first-class async
-  I/O (`httpx`) for outbound Parcelo API calls, automatic OpenAPI documentation,
-  and straightforward Pytest integration via `TestClient`.
-
-## 3. Why the Initial Queue Will Be Database-Backed (Planned)
-
-- **Status**: _Planned for future phases (not implemented in Phase 1)._
-- **Rationale**: Using PostgreSQL as the job/task queue (via
-  `FOR UPDATE SKIP LOCKED` and lease/heartbeat columns) keeps job state,
-  shipment rows, and retry state in a single transactional store. This avoids
-  dual-write consistency bugs between a database and an external broker and
-  simplifies crash recovery when the backend container is killed mid-job.
-
-## 4. Why Redis Is Not Introduced in Phase 1
-
-- **Implemented (Phase 1)**: No Redis container or client dependency is
-  included.
-- **Rationale**: The entire Compose stack must stay under 1.5 GB RAM. Adding
-  Redis in Phase 1 would introduce operational and memory overhead without a
-  demonstrated bottleneck. PostgreSQL can handle both durable state and
-  rate-limited work coordination for the 10,000-row workload; Redis would only
-  be reconsidered if profiling in later phases reveals a concrete need.
-
-## 5. Why a Modular Monolith Was Selected
-
-- **Status**: _Planned architecture for the backend (to be implemented
-  progressively in future phases)._
-- **Decision**: Build the application as a modular monolith rather than
-  splitting it into multiple microservices.
-
-### Rationale
-
-The application has several distinct responsibilities, including CSV processing,
-job management, shipment lookup, tracking history retrieval, address validation,
-task scheduling and result generation.
-
-Although these responsibilities are logically separate, they do not need to run
-as independent services for this assignment.
-
-A modular monolith allows us to organize the backend into clearly separated
-modules while keeping them within a single FastAPI application and deployment
-unit.
-
-### Why This Approach?
-
-1. **Simpler deployment:** Only one backend service needs to be built, deployed
-   and monitored.
-2. **Lower infrastructure overhead:** We avoid additional containers and
-   inter-service communication.
-3. **Easier debugging:** Related operations can be traced within one
-   application.
-4. **Database consistency:** Modules can use the same PostgreSQL database and
-   transactions.
-5. **Clear separation of responsibilities:** Each module has a defined purpose,
-   making the code easier to test and maintain.
-6. **Faster development:** This approach reduces architectural complexity within
-   the assignment's time constraints.
-
-### Trade-offs
-
-A modular monolith is simpler to operate but does not provide independent
-deployment or scaling of individual modules. If the application grows
-substantially, heavily loaded components could eventually be extracted into
-separate services.
-
-For the current workload of 10,000 shipment records, the benefits of a modular
-monolith outweigh the additional complexity of microservices.
+This document records the architectural decisions implemented in the codebase so far. Each entry states what was chosen, why, what problem it addresses, relevant trade-offs, and what is actually implemented.
 
 ---
+
+## 1. FastAPI Backend & React Frontend (Modular Monolith)
+
+- **Choice**: Single FastAPI modular monolith (`backend/app/`) paired with a React 18 + TypeScript + Vite frontend (`frontend/`).
+- **Why**: FastAPI provides low memory overhead, async I/O (`httpx`), Pydantic-based configuration (`pydantic-settings`), and straightforward Pytest integration. A modular monolith keeps deployment, debugging, and database transactions within one service.
+- **Problem addressed**: Keeps infrastructure simple and lightweight within Docker Compose memory constraints.
+- **Alternatives & trade-offs**: Microservices allow independent scaling but add container, networking, and operational overhead unnecessary for this workload.
+- **Implemented**: FastAPI app factory, CORS middleware, environment settings, health endpoints (`/health`, `/health/db`, `/health/parcelo`), streaming CSV parser, ORM models, and minimal React connectivity status page.
+
+## 2. PostgreSQL Persistent Storage
+
+- **Choice**: PostgreSQL 16 (`postgres:16-alpine`) with a named Docker volume (`postgres_data`), SQLAlchemy 2.0, Psycopg 3, and Alembic—without Redis, Celery, or Kafka.
+- **Why**: PostgreSQL provides ACID transactions, durable storage across restarts, JSONB support, partial indexes, and row-level locking in a single data store.
+- **Problem addressed**: Avoids extra infrastructure memory overhead and eliminates dual-write consistency issues between a database and an external broker.
+- **Alternatives & trade-offs**: Redis offers lower-latency in-memory coordination but adds another container and operational surface.
+- **Implemented**: PostgreSQL 16 container with `pg_isready` health check, `postgres_data` volume, SQLAlchemy session factory, and 11 tables across migrations `0001`–`0004`.
+
+## 3. Separation of `jobs`, `job_rows`, and `job_shipments`
+
+- **Choice**: Separate `jobs` (one per upload), `job_rows` (every non-blank CSV row), and `job_shipments` (one per unique valid normalized tracking number per job), linked by a same-job composite FK `(job_id, job_shipment_id) REFERENCES job_shipments(job_id, id) ON DELETE SET NULL (job_shipment_id)`.
+- **Why**: Input rows (including duplicates and invalid rows) must preserve their original `row_index` and `order_id`, while enrichment state belongs to each unique tracking number within a job.
+- **Problem addressed**: Prevents cross-job references, preserves duplicate/invalid rows without creating duplicate enrichment targets, and separates `parse_status` from `processing_status`.
+- **Alternatives & trade-offs**: A single table for rows and shipments complicates deduplication; composite FKs add schema verbosity in exchange for database-enforced tenant/job isolation.
+- **Implemented**: ORM models in `backend/app/models/job.py`, migration `0001_core_job_tables`, and PostgreSQL constraint/cascade tests in `backend/tests/test_job_models.py`.
+
+## 4. Canonical `shipments` & Deduplicated `shipment_events`
+
+- **Choice**: Store canonical shipment data in `shipments` keyed by `UNIQUE(parcelo_shipment_id)` and `UNIQUE(normalized_tracking_number, carrier)` (both `NOT NULL`), referenced via `job_shipments.shipment_id`. Store tracking history in `shipment_events` with `UNIQUE(shipment_id, upstream_event_id)` and JSONB `raw_payload`.
+- **Why**: Tracking numbers are not assumed globally unique across carriers; both `parcelo_shipment_id` and `(normalized_tracking_number, carrier)` reflect Parcelo's OpenAPI schema.
+- **Problem addressed**: Allows multiple jobs to reference one canonical shipment and prevents duplicate event rows if pagination replays overlapping events.
+- **Alternatives & trade-offs**: Storing events as a JSON array on `shipments` avoids a table join but loses row-level uniqueness and indexed timestamp queries.
+- **Implemented**: `Shipment` and `ShipmentEvent` models in `backend/app/models/enrichment.py`, migration `0002_enrichment_and_queue`, and uniqueness tests in `backend/tests/test_enrichment_schema.py`.
+
+## 5. Per-Job Address Validation Deduplication
+
+- **Choice**: Store destination address validations in `address_validations` with `UNIQUE(job_id, address_fingerprint)`, `normalization_version`, JSONB `normalized_address`/`validation_result`, and nullable `expires_at`, linked to `job_shipments` via composite FK `(job_id, address_validation_id)`.
+- **Why**: Matches the per-job address deduplication requirement while preventing cross-job foreign-key leakage.
+- **Problem addressed**: Enforces one validation record per unique address fingerprint within a job and allows multiple `job_shipments` in that job to reference it.
+- **Alternatives & trade-offs**: Global cross-job caching would violate per-job deduplication; per-shipment validation would duplicate billable calls.
+- **Implemented**: `AddressValidation` model in `backend/app/models/enrichment.py`, migration `0002_enrichment_and_queue`, and per-job uniqueness / cross-job rejection tests.
+
+## 6. PostgreSQL-Backed Task & Task-Item Tables
+
+- **Choice**: Define `processing_tasks` (`lookup_batch`, `events_page`, `address_validate_batch`) and `processing_task_items` with `UNIQUE(task_id, item_index)`, XOR target check (`job_shipment_id` vs. `address_fingerprint`), index caps (`<25` lookup, `<10` address), and a partial unique index allowing only one active `events_page` task per `job_shipment_id`.
+- **Why**: Keeps work units and per-item batch outcomes in the same transactional database as shipment data.
+- **Problem addressed**: Allows partial batch outcomes to be recorded independently per item, enforces positional uniqueness and batch-size ceilings, and prevents duplicate active `events_page` tasks for one shipment.
+- **Alternatives & trade-offs**: JSON arrays for batch items are simpler but cannot enforce relational FKs or per-item uniqueness constraints.
+- **Implemented**: `ProcessingTask` and `ProcessingTaskItem` models in `backend/app/models/queue.py`, migrations `0002`–`0004`, and constraint/index tests.
+
+## 7. Task Lease & Fencing Fields
+
+- **Choice**: Include `locked_by`, `lease_token` (UUID), `lease_until`, `heartbeat_at`, `started_at`, `completed_at`, `next_cursor`, `pages_completed`, `records_fetched`, and `last_page_fetched_at` directly on `processing_tasks`, backed by partial indexes `ix_processing_tasks_ready` and `ix_processing_tasks_expired_leases`.
+- **Why**: Keeps lease ownership and pagination checkpoint metadata atomic with task state without a separate lease table.
+- **Problem addressed**: Provides the schema fields and indexes needed to fence stale updates via `lease_token` and locate expired running leases.
+- **Alternatives & trade-offs**: A separate `worker_leases` table adds join overhead without clear benefit for 1:1 task leases.
+- **Implemented**: Columns, check constraints, and partial indexes on `processing_tasks` (`0002_enrichment_and_queue`), plus a SQL-level `lease_token` fencing test.
+
+## 8. Global Concurrency Reservation Schema (`in_flight_reservations`)
+
+- **Choice**: Add a dedicated `in_flight_reservations` table (`id`, `worker_id`, `bucket_name`, `endpoint`, `created_at`, `expires_at`) with `expires_at > created_at` and indexes on `expires_at` and `worker_id`, alongside a `'global'` row in `rate_limit_state`.
+- **Why**: A bare integer counter can remain permanently stuck if a process terminates unexpectedly.
+- **Problem addressed**: Represents individual in-flight HTTP slots as expiring lease records rather than an unowned counter.
+- **Alternatives & trade-offs**: An in-process semaphore only works for a single process; a bare DB counter leaks on `SIGKILL`.
+- **Implemented**: `InFlightReservation` model in `backend/app/models/operations.py`, migration `0004_harden_reservations_tasks`, and reservation creation/expiry/reclamation tests.
+
+## 9. Core & Validation Rate-Limit State and API Request Logging
+
+- **Choice**: Seed `rate_limit_state` with `'global'`, `'core'` (50 req/s, burst 100), and `'validate'` (2 req/s, burst 2) rows (without fixed-window 429 columns), and store outbound call logs in `api_request_logs` indexed by `task_id`, `(http_status, request_timestamp)`, and `(endpoint, request_timestamp)`.
+- **Why**: Separates `core` and `validate` token-bucket state while keeping `lockout_until` and `retry_after_until` persisted, and enables rolling-window 429 queries and error debugging via `api_request_logs` without storing secrets.
+- **Problem addressed**: Avoids fixed-window 429 boundary errors and provides structured request telemetry.
+- **Alternatives & trade-offs**: Fixed-window counters on `rate_limit_state` were removed in migration `0004` to avoid inaccurate boundary counting.
+- **Implemented**: `RateLimitState` and `ApiRequestLog` models in `backend/app/models/operations.py`, migrations `0002`–`0004`, and rolling-window query tests.
+
+## 10. Incremental Alembic Migrations & Unchanged Parcelo Mock
+
+- **Choice**: Apply schema changes through incremental migrations (`0001` → `0002` → `0003` → `0004`) verified in isolated temporary PostgreSQL databases, and keep `parcelo-mock/` unmodified.
+- **Why**: Preserves existing data and migration history while ensuring parity with the company-provided mock API.
+- **Problem addressed**: Prevents destructive test runs against `enrichment_db` and avoids drift from the grading mock.
+- **Alternatives & trade-offs**: Rewriting earlier migrations is simpler early on but unsafe once applied.
+- **Implemented**: Migrations `0001`–`0004` in `backend/alembic/versions/`, isolated migration tests, and untouched `parcelo-mock/`.
