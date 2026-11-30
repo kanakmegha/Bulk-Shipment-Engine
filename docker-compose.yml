@@ -1,0 +1,62 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-enrichment}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-enrichment_dev_pw}
+      POSTGRES_DB: ${POSTGRES_DB:-enrichment_db}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-enrichment} -d ${POSTGRES_DB:-enrichment_db}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  parcelo:
+    build: ./parcelo-mock
+    image: parcelo-mock:1.0
+    command: ["serve", "--seed", "42", "--brownout"]
+    ports:
+      - "4000:4000"
+    restart: unless-stopped
+
+  backend:
+    build: ./backend
+    ports:
+      - "8080:8080"
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://enrichment:enrichment_dev_pw@postgres:5432/enrichment_db}
+      PARCELO_BASE_URL: ${PARCELO_BASE_URL:-http://parcelo:4000}
+      PARCELO_API_KEY: ${PARCELO_API_KEY:-candidate}
+      PARCELO_TIMEOUT_SECONDS: ${PARCELO_TIMEOUT_SECONDS:-3.0}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      parcelo:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      start_period: 10s
+      retries: 5
+    restart: unless-stopped
+
+  frontend:
+    build: ./frontend
+    ports:
+      - "5173:5173"
+    environment:
+      VITE_API_BASE_URL: ${VITE_API_BASE_URL:-http://localhost:8080}
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
