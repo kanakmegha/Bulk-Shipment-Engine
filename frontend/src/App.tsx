@@ -1,102 +1,65 @@
 import { useCallback, useEffect, useState } from "react";
+import {
+  DashboardLayout,
+  type NavRoute,
+} from "./components/layout/DashboardLayout";
+import { JobsPage } from "./pages/JobsPage";
+import { UploadPage } from "./pages/UploadPage";
+import { JobDetailsPage } from "./pages/JobDetailsPage";
 
-type ServiceState = "checking" | "online" | "offline";
+type ParsedRoute =
+  | { page: "jobs" }
+  | { page: "upload" }
+  | { page: "job-details"; jobId: string };
 
-interface HealthStatus {
-  backend: ServiceState;
-  database: ServiceState;
-  parcelo: ServiceState;
-  lastChecked: string | null;
-}
-
-const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL as string | undefined) || "http://localhost:8080";
-
-async function probeEndpoint(path: string): Promise<ServiceState> {
-  try {
-    const response = await fetch(`${API_BASE_URL.replace(/\/$/, "")}${path}`);
-    return response.ok ? "online" : "offline";
-  } catch {
-    return "offline";
+function parsePath(pathname: string): ParsedRoute {
+  const cleaned = pathname.replace(/\/+$/, "") || "/";
+  if (cleaned === "/upload") {
+    return { page: "upload" };
   }
+  const jobMatch = cleaned.match(/^\/jobs\/([^/]+)$/);
+  if (jobMatch) {
+    return { page: "job-details", jobId: decodeURIComponent(jobMatch[1]) };
+  }
+  return { page: "jobs" };
 }
 
 export default function App() {
-  const [status, setStatus] = useState<HealthStatus>({
-    backend: "checking",
-    database: "checking",
-    parcelo: "checking",
-    lastChecked: null,
-  });
-
-  const checkServices = useCallback(async () => {
-    setStatus((prev) => ({
-      ...prev,
-      backend: "checking",
-      database: "checking",
-      parcelo: "checking",
-    }));
-
-    const [backend, database, parcelo] = await Promise.all([
-      probeEndpoint("/health"),
-      probeEndpoint("/health/db"),
-      probeEndpoint("/health/parcelo"),
-    ]);
-
-    setStatus({
-      backend,
-      database,
-      parcelo,
-      lastChecked: new Date().toLocaleTimeString(),
-    });
-  }, []);
+  const [pathname, setPathname] = useState<string>(
+    () => window.location.pathname
+  );
+  const [refreshSignal, setRefreshSignal] = useState(0);
 
   useEffect(() => {
-    void checkServices();
-  }, [checkServices]);
+    const onPopState = () => setPathname(window.location.pathname);
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
 
-  const rows: { label: string; endpoint: string; state: ServiceState }[] = [
-    { label: "Backend API", endpoint: "GET /health", state: status.backend },
-    { label: "PostgreSQL Database", endpoint: "GET /health/db", state: status.database },
-    { label: "Parcelo Mock Service", endpoint: "GET /health/parcelo", state: status.parcelo },
-  ];
+  const navigate = useCallback((nextPath: string) => {
+    if (nextPath !== window.location.pathname) {
+      window.history.pushState({}, "", nextPath);
+    }
+    setPathname(nextPath);
+  }, []);
+
+  const route = parsePath(pathname);
+  const activeNav: NavRoute = route.page === "upload" ? "upload" : "jobs";
 
   return (
-    <main className="container">
-      <header className="header">
-        <h1>Bulk Shipment Enrichment Engine</h1>
-        <p className="subtitle">Phase 1 — Project Foundation &amp; Service Connectivity</p>
-      </header>
-
-      <section className="card" aria-label="Service status">
-        <div className="card-header">
-          <h2>System Status</h2>
-          <button type="button" className="refresh-btn" onClick={() => void checkServices()}>
-            Refresh
-          </button>
-        </div>
-
-        <ul className="status-list">
-          {rows.map((row) => (
-            <li key={row.label} className="status-item">
-              <div>
-                <div className="service-name">{row.label}</div>
-                <div className="service-endpoint">{row.endpoint}</div>
-              </div>
-              <span className={`badge badge-${row.state}`}>
-                {row.state === "checking"
-                  ? "Checking..."
-                  : row.state === "online"
-                    ? "Connected"
-                    : "Unavailable"}
-              </span>
-            </li>
-          ))}
-        </ul>
-
-        {status.lastChecked && (
-          <p className="timestamp">Last checked at {status.lastChecked}</p>
-        )}
-      </section>
-    </main>
+    <DashboardLayout activeNav={activeNav} onNavigate={navigate}>
+      {route.page === "jobs" && (
+        <JobsPage onNavigate={navigate} refreshSignal={refreshSignal} />
+      )}
+      {route.page === "upload" && (
+        <UploadPage
+          onNavigate={navigate}
+          onJobCreated={() => setRefreshSignal((n) => n + 1)}
+        />
+      )}
+      {route.page === "job-details" && (
+        <JobDetailsPage jobId={route.jobId} onNavigate={navigate} />
+      )}
+    </DashboardLayout>
   );
 }
