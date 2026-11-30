@@ -17,6 +17,8 @@ class Settings(BaseSettings):
     parcelo_timeout_seconds: float = 3.0
 
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
+    max_upload_bytes: int = 10 * 1024 * 1024  # 10 MB
+    ingestion_batch_size: int = 1000
 
     model_config = SettingsConfigDict(
         env_file=".env",
