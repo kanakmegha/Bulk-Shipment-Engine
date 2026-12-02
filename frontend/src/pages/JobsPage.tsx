@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
 import { listJobs } from "../services/jobs";
+import {
+  loadJobsListSnapshot,
+  reconcileCachedJobsWithList,
+  saveJobsListSnapshot,
+} from "../services/jobCache";
 import type { JobResponse } from "../types/job";
 import {
   JobStateBadge,
@@ -13,17 +18,33 @@ interface JobsPageProps {
 }
 
 export function JobsPage({ onNavigate, refreshSignal }: JobsPageProps) {
-  const [jobs, setJobs] = useState<JobResponse[]>([]);
-  const [loading, setLoading] = useState(true);
+  const initialListSnapshot = loadJobsListSnapshot();
+  const [jobs, setJobs] = useState<JobResponse[]>(
+    () => initialListSnapshot?.jobs ?? []
+  );
+  const [hasCachedList, setHasCachedList] = useState<boolean>(
+    () => initialListSnapshot !== null
+  );
+  const [lastUpdatedAt, setLastUpdatedAt] = useState<string | null>(
+    () => initialListSnapshot?.updatedAt ?? null
+  );
+  const [loading, setLoading] = useState(initialListSnapshot === null);
   const [error, setError] = useState<string | null>(null);
 
   const loadJobs = useCallback(async () => {
     setLoading(true);
-    setError(null);
     try {
       const data = await listJobs(50, 0);
+      const nowIso = new Date().toISOString();
+      // Backend response is the source of truth: replace list and prune deleted job snapshots.
       setJobs(data);
+      setHasCachedList(true);
+      setLastUpdatedAt(nowIso);
+      setError(null);
+      saveJobsListSnapshot(data, nowIso);
+      reconcileCachedJobsWithList(data);
     } catch (err) {
+      // Preserve cached jobs when backend is unavailable; never treat connection errors as deletions.
       setError(
         err instanceof Error ? err.message : "Failed to load jobs."
       );
@@ -101,16 +122,34 @@ export function JobsPage({ onNavigate, refreshSignal }: JobsPageProps) {
         </div>
 
         {error && (
-          <div className="alert alert-error" role="alert">
-            <span>{error}</span>
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              onClick={() => void loadJobs()}
-            >
-              Retry
-            </button>
-          </div>
+          hasCachedList ? (
+            <div className="alert alert-warning" role="status">
+              <span>
+                <strong>Backend unavailable — showing previously saved data.</strong>
+                {lastUpdatedAt && (
+                  <> Last successful update: {formatTimestamp(lastUpdatedAt)}.</>
+                )}
+              </span>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => void loadJobs()}
+              >
+                Retry connection
+              </button>
+            </div>
+          ) : (
+            <div className="alert alert-error" role="alert">
+              <span>{error}</span>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => void loadJobs()}
+              >
+                Retry
+              </button>
+            </div>
+          )
         )}
 
         {loading && jobs.length === 0 ? (

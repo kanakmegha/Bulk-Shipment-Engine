@@ -1,9 +1,12 @@
-import { apiRequest } from "./api";
+import { API_BASE_URL, apiRequest } from "./api";
 import type {
+  JobProgressResponse,
   JobResponse,
   JobRowsPageResponse,
   ParseStatus,
   ProcessingStatus,
+  TaskStatus,
+  TaskType,
 } from "../types/job";
 
 export interface GetJobRowsParams {
@@ -11,6 +14,13 @@ export interface GetJobRowsParams {
   offset?: number;
   parseStatus?: ParseStatus | null;
   processingStatus?: ProcessingStatus | null;
+}
+
+export interface GetJobProgressParams {
+  taskType?: TaskType | null;
+  taskStatus?: TaskStatus | null;
+  tasksLimit?: number;
+  tasksOffset?: number;
 }
 
 export async function listJobs(
@@ -60,4 +70,34 @@ export async function getJobRows(
   return apiRequest<JobRowsPageResponse>(
     `/api/v1/jobs/${encodeURIComponent(jobId)}/rows${suffix}`
   );
+}
+
+
+export async function getJobProgress(
+  jobId: string,
+  params: GetJobProgressParams = {}
+): Promise<JobProgressResponse> {
+  const search = new URLSearchParams();
+  if (params.taskType) {
+    search.set("task_type", params.taskType);
+  }
+  if (params.taskStatus) {
+    search.set("task_status", params.taskStatus);
+  }
+  if (params.tasksLimit !== undefined) {
+    search.set("tasks_limit", String(params.tasksLimit));
+  }
+  if (params.tasksOffset !== undefined) {
+    search.set("tasks_offset", String(params.tasksOffset));
+  }
+  const query = search.toString();
+  const suffix = query ? `?${query}` : "";
+  return apiRequest<JobProgressResponse>(
+    `/jobs/${encodeURIComponent(jobId)}/progress${suffix}`
+  );
+}
+
+
+export function getJobResultsDownloadUrl(jobId: string): string {
+  return `${API_BASE_URL}/jobs/${encodeURIComponent(jobId)}/results`;
 }
