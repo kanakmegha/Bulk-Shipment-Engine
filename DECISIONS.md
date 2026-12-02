@@ -87,23 +87,24 @@ This document records the architectural decisions implemented in the codebase so
 
 ---
 
-## Engineering & Performance Architecture Decisions (2026-12-02)
+## 11. Performance & Concurrency Decisions
 
-- **API Rate Limiting and Concurrency Control (Implemented & Validated):**
-  - *Problem:* Per-request PostgreSQL token-bucket transactions added severe database contention and latency under 12-way concurrency.
-  - *Selected Approach:* In-process `LocalParceloRateLimiter` (`RATE_LIMIT_MODE=local`) enforcing `core 50/s burst 100`, `validate 1.8/s burst 1`, and `global 16`, while keeping `429`/`403` lockout state durably synchronized with PostgreSQL.
-  - *Trade-off:* Single-process coordination (supersedes the pure-PostgreSQL rate-limit hot path for single-backend deployments).
-- **Transactional Event Persistence via `UNNEST` + `RETURNING id` (Implemented & Validated):**
-  - *Problem:* Multi-row SQLAlchemy `VALUES` inserts and in-transaction Pydantic JSON serialization were the largest database persistence cost.
-  - *Selected Approach:* Out-of-transaction JSONB payload preparation combined with PostgreSQL `UNNEST ... ON CONFLICT (shipment_id, upstream_event_id) DO NOTHING RETURNING id`.
-  - *Trade-off:* Retains `RETURNING id` because psycopg3 returns `rowcount=-1` without it; preserves exact idempotent inserted-row counts.
-- **Bulk Shipment Lookup and Canonical Data Persistence (Implemented & Validated — Frozen Performance Reference):**
-  - *Problem:* Per-shipment `SELECT` + `INSERT` + `UPDATE` loops inside 25-item lookup batches caused 75 sequential SQL round-trips per batch.
-  - *Selected Approach:* Replaced with 3 set-based SQL statements (`_bulk_upsert_canonical_shipments()` + set-based `UPDATE job_shipments FROM (VALUES ...)`) while preserving `(tracking_number, carrier)` conflict detection.
-- **Decoupled Batch Task Dispatch and Bounded Persistence Pipeline (Implemented — Experimental):**
-  - *Problem:* Coupled per-task claiming, HTTP I/O, and synchronous DB persistence capped effective HTTP concurrency at `~5` out of `16`.
-  - *Selected Approach:* `ROW_NUMBER()` water-filling fair-share batch claiming (`claim_tasks_batch`) feeding `dispatch_queue(20)`, `12` async HTTP workers releasing global slots immediately after HTTP, and a bounded `persist_queue(32)` drained by configurable persistence workers (`PERSIST_WORKER_CONCURRENCY=4`), with `continuation_queue` dispatching page `N+1` only after page `N` commits durably.
-  - *Status:* Functional and unit/E2E tested; multi-run scaling validation across persistence worker counts (`4, 6, 8`) and `1,000`-row workloads remains incomplete.
-- **Live Job Progress and Terminal Lease-Expiry Failure Recovery (Implemented & Validated):**
-  - *Problem:* Deferred `jobs`-row counter updates caused stale live dashboard progress, and terminal lease-expiry failures on tracking-history tasks did not fail their parent `JobShipment` or `JobRow` records.
-  - *Selected Approach:* `GET /jobs/{id}` and `GET /jobs/{id}/progress` aggregate authoritative `JobRow` counts in one `GROUP BY` query for running jobs without writing to `jobs`; `reclaim_expired_leases()` atomically fails `JobShipment`/`JobRow` and finalizes the `Job` when an `events_page` task hits `lease_expired_max_attempts`.
+- **API Rate Limiting and Concurrency Control (`LocalParceloRateLimiter`):**
+  - *Problem:* Per-request PostgreSQL token-bucket transactions (`SELECT ... FOR UPDATE` on `rate_limit_state`) added severe database contention under concurrent workers.
+  - *Choice:* In-process `LocalParceloRateLimiter` (`RATE_LIMIT_MODE=local`) enforcing `core` (50 req/s, burst 100), conservative `validate` pacing (1.8 req/s, burst 1), and a strict global 16 in-flight cap, while synchronizing `429`/`403` lockout and `Retry-After` state durably with PostgreSQL.
+  - *Trade-off:* Single-process coordination (suitable for a single-backend Docker Compose deployment; multi-replica deployments would use the PostgreSQL-backed limiter mode).
+- **CSV Ingestion via Transactional PostgreSQL `COPY`:**
+  - *Choice:* `_flush_chunk()` streams bounded 1,000-row chunks through `COPY ... FROM STDIN` on the active SQLAlchemy transaction's `psycopg` connection (with automatic fallback to `executemany`), preserving ACID rollback, all constraints/indexes, and bounded memory.
+- **Set-Based Bulk Lookup & `UNNEST` Event Persistence:**
+  - *Choice:* Replaced per-shipment lookup loops (75 SQL round-trips per 25-item batch) with 3 set-based SQL statements (`_bulk_upsert_canonical_shipments()` + `UPDATE job_shipments FROM (VALUES ...)`), and replaced multi-row event inserts with out-of-transaction JSONB preparation + PostgreSQL `UNNEST ... ON CONFLICT (shipment_id, upstream_event_id) DO NOTHING RETURNING id`.
+- **Fair-Share Batch Dispatch & Decoupled Persistence Pipeline:**
+  - *Choice:* `ROW_NUMBER()` water-filling fair-share batch claiming (`claim_tasks_batch`) prevents large jobs from starving smaller concurrent jobs. Async HTTP workers release global concurrency slots immediately after HTTP completion and hand results to a bounded `persist_queue`, with `continuation_queue` dispatching event page `N+1` only after page `N` commits durably.
+  - *Trade-off:* Adds bounded in-memory queue coordination; multi-run scaling across persistence worker counts (`4, 6, 8`) and full 10,000-row validation remains in progress.
+- **Live Progress Aggregation & Terminal Failure Recovery:**
+  - *Choice:* `GET /jobs/{id}` and `GET /jobs/{id}/progress` aggregate authoritative `JobRow` counts in one `GROUP BY` query for running jobs; `reclaim_expired_leases()` and `recover_completed_jobs()` atomically propagate terminal failures (including `shipment_not_found` → `not_found` and `lease_expired_max_attempts` → `failed`) without fabricating rows.
+
+## 12. Benchmark Observations & Known Limitations
+
+- **Theoretical Parcelo Floor (10,000-Row Dataset):** On `phase6b_stress_test.csv` (`9,000` unique shipments, `~16,575` event pages, `360` lookup batches, `3,761` unique addresses → `377` optimal validation batches), the `50 req/s` Core rate-limit floor is `336.7 s` (`5.61 min`), and Little's Law at `16` global in-flight requests and `~566 ms` mean upstream latency yields a `~599 s` (`~10.0 min`) concurrency floor before upstream brownout retries.
+- **Measured Throughput:** Verified 500-row runs average `121.56 s` (`246.8 rows/min`), 1,000-row scaling measured `234.82 s` (`255.0 rows/min`), and a full 10,000-row baseline run completed in `53.04 min` (`10,000/10,000` rows, `0` lockouts, `89.43 MiB` backend RSS).
+- **Known Limitation — 10,000-Row / 10-Minute Target:** The 10,000-row / 10-minute target has **not yet been demonstrated** in a verified end-to-end 10K benchmark; reaching `>= 1,000 rows/min` on this workload will likely require further reducing per-page DB persistence overhead (e.g., native async `psycopg` / `AsyncSession`) and completing concurrency tuning up to the 16-request cap.

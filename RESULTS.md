@@ -41,7 +41,7 @@ All numbers below are **actual observed measurements** from the running Docker C
   - `/v1/shipments/{id}/events` (HTTP 200): `avg = 566 ms`, `p95 = 1,530 ms`
   - `/v1/addresses:validate` (HTTP 200): `avg = 574 ms`, `p95 = 1,595 ms`
   - **HTTP 429 rate**: `0.0%` (`0` lockouts)
-- **Key Findings**: Documented in [`PERFORMANCE_AUDIT.md`](./PERFORMANCE_AUDIT.md) and [`PERFORMANCE_OPTIMIZATION_PLAN.md`](./PERFORMANCE_OPTIMIZATION_PLAN.md).
+- **Key Findings**: See [`DECISIONS.md`](./DECISIONS.md#11-performance--concurrency-decisions) for the rate-limit/concurrency floor analysis and architectural trade-offs.
 
 ---
 
@@ -81,96 +81,9 @@ All numbers below are **actual observed measurements** from the running Docker C
 
 ---
 
-# Development Freeze Checkpoint & Performance Baseline (2026-12-02)
+## 5. Scaling Benchmarks (500-Row & 1,000-Row Workloads)
 
-> **Status:** **DEVELOPMENT FROZEN** — Feature development and performance optimization are temporarily frozen. This document (`RESULTS.md`) is the **single authoritative source of truth** for the frozen performance baseline, full development history (Stage 1 through Change 10B + Accounting/Recovery), current architecture, known issues, and future roadmap. See also [ARCHITECTURE.md](./docs/ARCHITECTURE.md), [PERFORMANCE_AUDIT.md](./PERFORMANCE_AUDIT.md), [PERFORMANCE_OPTIMIZATION_PLAN.md](./PERFORMANCE_OPTIMIZATION_PLAN.md), and [DECISIONS.md](./DECISIONS.md).
-
----
-
-## A. Project Overview
-
-- **Purpose:** BulkShipmentEngine ingests CSV files of shipment tracking numbers, deduplicates unique shipments, enriches them via the Parcelo API (batch lookup, paginated tracking history, and billable address validation), persists durable state in PostgreSQL (`synchronous_commit=on`), and serves live progress + CSV exports via FastAPI and React.
-- **Assignment Target:** Process **10,000 shipments within 10 minutes** (`>= 1,000 rows/min`) under fixed Parcelo API constraints (`core: 50 req/s, burst 100`; `validate: 1.8 req/s, burst 1`; `global concurrency: 16`) with zero billing violations, durable checkpoints, and exact aggregate consistency.
-- **Current Environment:** Docker Compose (`postgres:16-alpine`, `parcelo-mock:1.0`, FastAPI/SQLAlchemy/psycopg3 backend on `:8080`, React/Vite frontend on `:5173`).
-
----
-
-## B. Frozen Performance Baseline
-
-- **Selected Performance Baseline:** **Change 8 (Bulk Canonical Shipment Upsert & Set-Based `JobShipment` Update)**
-  - **Justification:** Change 8 has the most consistent, reproducible, clean 3-run 500-row benchmark (`121.56s` mean / `121.50s` median, all 3 runs `490 ok / 4 not_found / 6 failed`, `0` aggregate mismatches) AND a validated 1,000-row linear scaling run (`234.82s`, `255.0 rows/min`, `0` aggregate mismatches). Change 10A had one faster individual run (`104.70s`) but severe variance (`376.38s` host stall), and Change 10B is not yet fully performance-validated across all persistence worker counts (`4, 6, 8`) + `1,000`-row scaling.
-- **Git State:**
-  - Branch: `main`
-  - Latest committed `HEAD`: `6319b68` (`feat(enrichment): implement Parcelo shipment enrichment`)
-  - **Important:** Changes 1–10B, Stage 1–2B, accounting/recovery fixes, and performance docs are currently **uncommitted in the working tree** (preserved intact). The Git tag `performance-freeze-baseline` was **not** created on `6319b68` because `6319b68` predates Change 8; create the tag only after committing the verified checkpoint.
-- **Baseline Benchmark Metrics (`stage1_bench_500.csv`, 500 rows, 491 unique shipments):**
-  - **Runs (3):** `128.74s`, `114.45s`, `121.50s`
-  - **Mean / Median:** **`121.56s`** / **`121.50s`** (`246.8 rows/min`)
-  - **1,000-Row Scaling (`bench_1000.csv`, 998 rows, 980 unique shipments):** **`234.82s`** (**`255.0 rows/min`**)
-  - **Correctness:** `490 ok / 4 not_found / 6 failed` on all 3× 500-row runs; `977 ok / 9 not_found / 12 failed` on 1,000-row run; **`0` aggregate mismatches** on all runs.
-
----
-
-## C. Benchmark Comparison & Complete Development History
-
-### Benchmark Comparison Table (`stage1_bench_500.csv`, 500 rows unless noted)
-
-| Version | Runs / Rows | Processing Time(s) | Mean / Median | Correctness / Notes | Validated? |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **Stage 1** | 1× 500 | `123.58s` | `123.58s` | `490/4/6`, `0` mismatches (pre-instrumentation) | Historical ref |
-| **Change 5A + 5B** | 1× 500 | `162.47s` | `162.47s` | `490/4/6`, `0` mismatches; `insert_ms` `-81.0%` (`220.1s -> 41.9s`) | Component win |
-| **Change 6 (Baseline)** | 3× 500 | `142.29s`, `159.28s`, `121.30s` | `140.96s` / `142.29s` | All `490/4/6`, `0` mismatches; `HttpTrace` added | Baseline |
-| **Change 7 (Validation)** | 3× 500 | `138.73s`, `123.04s`, `130.85s` | `130.87s` / `130.85s` | All `490/4/6`, `0` mismatches; claim latency `-45.6%` (`369 -> 201 ms`) | Validated |
-| **Change 8 (FROZEN BASELINE)** | **3× 500 + 1× 1,000** | **500:** `128.74s`, `114.45s`, `121.50s` **1,000:** `234.82s` | **`121.56s` / `121.50s`** (`255.0 rows/min` @ 1k) | All `490/4/6`, `0` mismatches; `lookup_batch` `-56.9%` | **Validated Baseline** |
-| **Change 9** | 3× 500 | `129.11s`, `126.55s`*, `155.90s` | `137.19s` / `129.11s` | *Run 2 had 1 billable timeout (`479/4/17`); `agg_ms` `-60.9%`, no wall-clock gain | No wall-clock gain |
-| **Change 10A** | 3× 500 | `376.38s`*, `144.51s`, `104.70s` | `208.53s` / `144.51s` | *Run 1 host I/O stall (22 stale-lease drops recovered); claim DB time `-90.7%` | Experimental |
-| **Change 10B (`persist=4`)** | 3× 500 | `113.89s`, `125.91s`, `122.74s` | `120.85s` / `122.74s` | All `490/4/6`, `0` mismatches; `persist_queue` hit `max=32` (21×) | Experimental |
-| **Change 10B (`persist=6`)** | 3× 500 | `118.24s`, `257.85s`*, *(Run 3 host sleep)* | — | *Host sleep/I/O stall; incomplete series | Incomplete |
-| **Change 10B (20-row E2E)** | 1× 20 | `7.54s` | `7.54s` | `20/0/0`, `0` mismatches, `0` worker errors | Smoke verified |
-
-### Summary of Major Changes
-
-1. **Stage 1 (Aggregate Safety & Single-Txn Final Page):** Identifier caching across pages, `Shipment FOR UPDATE` locking, single-transaction final-page + `complete_task` + `finalize_job_state`. Retained & validated.
-2. **Stage 2A / 2B (Idle Backoff, Observability, Validate Short Wait):** Bounded idle backoff (`0.25s–2.0s`) + `notify_work_available()`, structured `TaskTimings`, immediate post-HTTP slot release, bounded `<=1.0s` validate short wait. Retained & validated.
-3. **Change 1 (`LocalParceloRateLimiter`):** In-process token buckets + `global_cap=16` with durable 429/403 sync to PG; cut `events_page` `rate_limit_ms` by `89.3%`. Retained & validated.
-4. **Change 2A / 2B (Bulk Scheduling & Pool Config):** Verified bulk `schedule_events_tasks_for_job()`; set `pool_pre_ping=False, pool_recycle=300` with recovery tests. Retained & validated.
-5. **Change 3A / 3B (Lookup Batch & Aggregate Refresh):** Set-based `UPDATE processing_task_items FROM (VALUES ...)`, preloaded shipment IDs in `_claim()`, kept `RETURNING ShipmentEvent.id`. Retained & validated.
-6. **Change 4 (`PersistPage` Instrumentation):** Non-overlapping phase timers in `event_pagination.py`. Retained.
-7. **Change 5A / 5B (Finalization Deferral & `UNNEST` Event Insert):** Deferred `UPDATE jobs` on `events_page` (`update_job_counters=False`); moved JSONB prep outside txn and switched to PostgreSQL `UNNEST ... ON CONFLICT DO NOTHING RETURNING id` (`insert_ms` `-81.0%`). Retained & validated.
-8. **Change 6 (`HttpTrace` Instrumentation):** Non-overlapping `httpcore` trace hooks in `parcelo_client.py`. Retained.
-9. **Change 7 (Atomic CTE `claim_next_task()`):** Collapsed 5 sequential claim queries into 1 atomic CTE `UPDATE ... RETURNING`; cut claim latency `-45.6%` to `-70.7%`. Retained & validated.
-10. **Change 8 (Bulk Lookup Upsert — Frozen Baseline):** Collapsed 75 per-shipment SQL round-trips/batch in `execute_batch_lookup()` to 3 set-based statements (`_bulk_upsert_canonical_shipments()` + `UPDATE job_shipments FROM (VALUES ...)`). Retained & validated.
-11. **Change 9 (CTE Aggregate Refresh & Finalization Guard):** Collapsed `_refresh_shipment_event_aggregates()` to 1 CTE `UPDATE` (`agg_ms` `-60.9%`) and `finalize_job_state()` to `UPDATE ... RETURNING`. Retained (correctness verified; no wall-clock gain).
-12. **Change 10A (Fair-Share Batch Dispatcher):** `claim_tasks_batch()` with `ROW_NUMBER()` water-filling fair-share + bounded `dispatch_queue` + `release_unstarted_leases()`. Retained (experimental; claim DB time `-90.7%`).
-13. **Change 10B (Bounded HTTP & Persistence Stages):** Split `fetch_events_page()` / `persist_events_page()`, `persist_queue(maxsize=32)`, `continuation_queue` (strict page `N` commit before page `N+1`), `PERSIST_WORKER_CONCURRENCY`. Retained (experimental; not yet fully performance-validated across `4/6/8`).
-14. **Accounting & Recovery Fixes:** Propagated terminal `events_page` lease-expiry failures in `reclaim_expired_leases()` to `JobShipment`/`JobRow`/`Job` in one transaction; added live `JobRow` `GROUP BY` progress aggregation in `GET /jobs/{id}` and `GET /jobs/{id}/progress`; repaired historical job `efc3c6af-bc7c-44d8-a4d0-bd79c6283140` (`done`, `500/500`, `489 ok / 4 nf / 7 fail`). Retained.
-
----
-
-## D. Current Implemented Architecture
-
-- **Dispatcher (`WorkerPool._dispatcher_loop`):** Single coroutine batch-claiming up to `12` tasks from PostgreSQL via `claim_tasks_batch()` (`ROW_NUMBER()` water-filling fair-share, `lookup_batch` priority, `max_validate_per_batch=2`, `FOR UPDATE OF pt SKIP LOCKED`, `gen_random_uuid()` lease tokens) into `dispatch_queue(maxsize=20)` with backpressure (`qsize <= 8` and `persist_queue.qsize() < 24`).
-- **HTTP Stage (`12` workers):** Drains `continuation_queue` first, then `dispatch_queue`. Checks `lease_until - 5s` before HTTP. Uses shared `LocalParceloRateLimiter` (`core 50/s burst 100`, `validate 1.8/s burst 1`, `global_cap=16`) and shared `ParceloClient` (`httpx.AsyncClient`). Releases global slot exact-once immediately after HTTP.
-- **Persistence Stage (`PERSIST_WORKER_CONCURRENCY`, default `4`):** Consumes `persist_queue(maxsize=32)`, executes lease-fenced `persist_events_page()` (`synchronous_commit=on`), and enqueues page `N+1` into `continuation_queue` **only after** page `N` commits durably (renewing lease if `<25s` remain).
-- **Recovery & Finalization:** `_recovery_loop()` runs every `10s` (`reclaim_expired_leases`, `reconcile_unscheduled_address_validations`, `recover_completed_jobs`). Terminal `events_page` lease-expiry failures now propagate atomically to `JobShipment`, `JobRow`, and `Job`.
-
----
-
-## E. Known Issues & Outstanding Validation
-
-1. **Backend Health Check (Resolved):** `docker-compose.yml` healthcheck timeout increased from `3s` → `10s` (`start_period: 15s`); `bulkshipmentengine-backend-1` is **`healthy`**.
-2. **`jobs.py` `NameError` (Resolved):** Missing `JobStatus` import fixed; `test_job_progress_api.py` passes (`4/4`).
-3. **Uncommitted Working Tree:** All Changes 1–10B sit uncommitted on top of `6319b68` (`main`). Must be committed cleanly before tagging `performance-freeze-baseline`.
-4. **Change 10B Incomplete Benchmarking:** `persist=4` completed (`120.85s` mean); `persist=6` and `persist=8` were interrupted by host sleep/restarts and need clean 3-run + 1,000-row validation before promoting 10B.
-5. **Lease Expiry Under Host Stalls:** Under heavy Docker Desktop I/O stalls, tasks can still approach the `60s` lease window (mitigated by `lease_until - 5s` stale drop + `<25s` renewal + terminal failure propagation).
-6. **Test Fixture Isolation:** `test_event_pagination.py::test_multi_page_pagination_persists_events_aggregates_and_task_checkpoint` hardcodes `("PX9000000001", "UPS")` against the shared DB, and `test_accounting_and_recovery.py` needs a minor `JobRow` column alignment check.
-
----
-
-## F. Future Roadmap (FROZEN Until Explicitly Reopened)
-
-1. **Reliability:** Commit & tag clean baseline; fix `test_accounting_and_recovery.py` & `test_event_pagination.py` fixture isolation; add automated lease-renewal heartbeat for items waiting in `persist_queue`.
-2. **Correctness:** Run full regression suite on a clean isolated test database before reopening performance work.
-3. **Performance (Frozen):** Complete clean Change 10B benchmarks (`persist=4, 6, 8` + `1,000`-row scaling); evaluate native async DB driver (`psycopg` async) or `WORKER_CONCURRENCY` scaling to reach `>= 1,000 rows/min` (`10,000` rows in `<10 min`).
-4. **Scalability:** Validate 10,000-row end-to-end run on `phase6b_stress_test.csv` with WAL/checkpoint and memory profiling.
-5. **Observability:** Surface `persist_queue` depth, effective HTTP concurrency, and lease-reclaim counts on the dashboard.
+- **500-Row Benchmark (`stage1_bench_500.csv`, 491 unique shipments, 3 runs):** `128.74 s`, `114.45 s`, `121.50 s` → **mean `121.56 s` / median `121.50 s`** (`246.8 rows/min`), `490 ok / 4 not_found / 6 failed`, `0` aggregate mismatches.
+- **1,000-Row Scaling (`bench_1000.csv`, 998 rows, 980 unique shipments):** **`234.82 s`** (`255.0 rows/min`), `977 ok / 9 not_found / 12 failed`, `0` aggregate mismatches.
+- **20-Row E2E Smoke Run (decoupled HTTP + persistence pipeline):** **`7.54 s`**, `20/20 ok`, `0` aggregate mismatches, `0` worker errors.
+- **Status of 10,000-Row / 10-Minute Target:** Not yet demonstrated in a verified 10K benchmark; see [`DECISIONS.md`](./DECISIONS.md#12-benchmark-observations--known-limitations) for the mathematical floor and remaining bottlenecks.

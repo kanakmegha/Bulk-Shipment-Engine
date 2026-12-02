@@ -113,7 +113,7 @@ docker compose exec -T backend pytest \
   - **500 rows:** `128.74s`, `114.45s`, `121.50s` → **`121.56s` mean / `121.50s` median** (`246.8 rows/min`, all `490 ok / 4 not_found / 6 failed`, `0` aggregate mismatches).
   - **1,000 rows (`bench_1000.csv`):** **`234.82s`** (**`255.0 rows/min`**, `0` aggregate mismatches).
 - **Assignment Performance Target (`10,000` shipments in `10` minutes = `1,000 rows/min`):**
-  - **Not yet demonstrated.** Measured throughput is `~255 rows/min` (~25% of target). No verified 10,000-row run under 10 minutes exists yet. See [`RESULTS.md`](./RESULTS.md) and [`PERFORMANCE_AUDIT.md`](./PERFORMANCE_AUDIT.md) for the complete analysis.
+  - **Not yet demonstrated.** Measured throughput is `~255 rows/min` (~25% of target). No verified 10,000-row run under 10 minutes exists yet. See [`RESULTS.md`](./RESULTS.md) and [`DECISIONS.md`](./DECISIONS.md) for the complete analysis.
 - **Known Limitations:**
   - The batch task dispatcher and separate HTTP/persistence pipeline are retained in the codebase as **experimental** pending clean multi-run validation across `PERSIST_WORKER_CONCURRENCY=4, 6, 8` and `1,000`-row scaling.
   - Docker Desktop host I/O variance can cause sporadic latency spikes and lease-expiry pressure.
@@ -125,5 +125,4 @@ docker compose exec -T backend pytest \
 - [`RESULTS.md`](./RESULTS.md) — Authoritative development freeze checkpoint, benchmark history, and roadmap
 - [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) — System architecture, pipeline stages, database schema, and transaction boundaries
 - [`DECISIONS.md`](./DECISIONS.md) — Architectural decision records (ADRs)
-- [`PERFORMANCE_AUDIT.md`](./PERFORMANCE_AUDIT.md) — Historical 10,000-row theoretical feasibility audit
-- [`PERFORMANCE_OPTIMIZATION_PLAN.md`](./PERFORMANCE_OPTIMIZATION_PLAN.md) — Optimization plan and implementation status
+- [`DECISIONS.md`](./DECISIONS.md) — Architectural and performance decisions, trade-offs, and known limitations
