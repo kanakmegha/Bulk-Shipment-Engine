@@ -8,14 +8,15 @@ status updates atomically. Performs no automatic retries.
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 
-from sqlalchemy import case, func, select, update
-from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy import case, column, func, select, tuple_, update, values
+from sqlalchemy.dialects.postgresql import UUID as PgUUID, insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -80,6 +81,7 @@ class BatchLookupExecutionResult:
     items: list[BatchLookupItemResult]
     log_record: RequestLogRecord
     rate_limit: RateLimitHeaders
+    terminal_rows_transitioned: int = 0
 
 
 def build_lookup_batches(
@@ -123,32 +125,26 @@ def _persist_request_log(db: Session, record: RequestLogRecord) -> None:
     )
 
 
-def _reconcile_job_counters(db: Session, job_ids: set[uuid.UUID]) -> None:
-    """Recompute Job counters from persisted JobRow statuses inside the write transaction.
-
-    Counts input JobRows (including duplicates) rather than unique JobShipments,
-    only counting terminal statuses (ok, not_found, failed) as processed_rows.
-    """
+def _reconcile_job_counters(
+    db: Session,
+    not_found_deltas: dict[uuid.UUID, int],
+    failed_deltas: dict[uuid.UUID, int],
+) -> None:
+    """Atomically increment Job counters for rows transitioned during batch lookup."""
+    job_ids = set(not_found_deltas) | set(failed_deltas)
     for job_id in job_ids:
-        rows = db.execute(
-            select(JobRow.processing_status, func.count(JobRow.id))
-            .where(JobRow.job_id == job_id)
-            .group_by(JobRow.processing_status)
-        ).all()
-        counts = {status_val: int(cnt) for status_val, cnt in rows}
-        successful_rows = counts.get(ProcessingStatus.OK.value, 0)
-        not_found_rows = counts.get(ProcessingStatus.NOT_FOUND.value, 0)
-        failed_rows = counts.get(ProcessingStatus.FAILED.value, 0)
-        processed_rows = successful_rows + not_found_rows + failed_rows
-
+        nf_delta = not_found_deltas.get(job_id, 0)
+        f_delta = failed_deltas.get(job_id, 0)
+        total_delta = nf_delta + f_delta
+        if total_delta <= 0:
+            continue
         db.execute(
             update(Job)
             .where(Job.id == job_id)
             .values(
-                processed_rows=processed_rows,
-                successful_rows=successful_rows,
-                not_found_rows=not_found_rows,
-                failed_rows=failed_rows,
+                not_found_rows=Job.not_found_rows + nf_delta,
+                failed_rows=Job.failed_rows + f_delta,
+                processed_rows=Job.processed_rows + total_delta,
             )
         )
 
@@ -212,6 +208,81 @@ def _upsert_canonical_shipment(db: Session, payload: ParceloShipment) -> uuid.UU
         ) from exc
 
 
+def _bulk_upsert_canonical_shipments(
+    db: Session, payloads: Sequence[ParceloShipment]
+) -> dict[str, uuid.UUID]:
+    """Idempotently bulk-upsert canonical ``Shipment`` rows in 2 SQL statements.
+
+    Preserves ``ShipmentIdentityConflictError`` detection for conflicting
+    ``(normalized_tracking_number, carrier)`` ownership.
+    """
+    if not payloads:
+        return {}
+
+    unique_by_pid: dict[str, ParceloShipment] = {}
+    for p in payloads:
+        unique_by_pid[p.id] = p
+    unique_payloads = list(unique_by_pid.values())
+
+    # 1. Single conflict check across all (tracking_number, carrier) pairs in the batch.
+    pairs = [(p.tracking_number, p.carrier) for p in unique_payloads]
+    existing_rows = db.execute(
+        select(
+            Shipment.normalized_tracking_number,
+            Shipment.carrier,
+            Shipment.parcelo_shipment_id,
+        ).where(
+            tuple_(Shipment.normalized_tracking_number, Shipment.carrier).in_(pairs)
+        )
+    ).all()
+    existing_map = {(r[0], r[1]): r[2] for r in existing_rows}
+    for p in unique_payloads:
+        existing_pid = existing_map.get((p.tracking_number, p.carrier))
+        if existing_pid is not None and existing_pid != p.id:
+            raise ShipmentIdentityConflictError(
+                f"Canonical shipment conflict for ({p.tracking_number}, {p.carrier}): "
+                f"existing parcelo_shipment_id={existing_pid} != incoming {p.id}"
+            )
+
+    # 2. Single bulk INSERT ... ON CONFLICT (parcelo_shipment_id) DO UPDATE RETURNING.
+    now = datetime.now(timezone.utc)
+    rows_to_upsert = [
+        {
+            "id": uuid.uuid4(),
+            "parcelo_shipment_id": p.id,
+            "normalized_tracking_number": p.tracking_number,
+            "carrier": p.carrier,
+            "status": p.status,
+            "origin": p.origin.model_dump(),
+            "destination": p.destination.model_dump(),
+            "raw_payload": p.model_dump(),
+            "fetched_at": now,
+        }
+        for p in unique_payloads
+    ]
+    insert_stmt = pg_insert(Shipment).values(rows_to_upsert)
+    stmt = insert_stmt.on_conflict_do_update(
+        index_elements=["parcelo_shipment_id"],
+        set_={
+            "normalized_tracking_number": insert_stmt.excluded.normalized_tracking_number,
+            "carrier": insert_stmt.excluded.carrier,
+            "status": insert_stmt.excluded.status,
+            "origin": insert_stmt.excluded.origin,
+            "destination": insert_stmt.excluded.destination,
+            "raw_payload": insert_stmt.excluded.raw_payload,
+            "fetched_at": insert_stmt.excluded.fetched_at,
+            "updated_at": now,
+        },
+    ).returning(Shipment.parcelo_shipment_id, Shipment.id)
+    try:
+        returned = db.execute(stmt).all()
+    except IntegrityError as exc:
+        raise ShipmentIdentityConflictError(
+            "Canonical shipment uniqueness conflict during bulk upsert"
+        ) from exc
+    return {str(r[0]): r[1] for r in returned}
+
+
 async def execute_batch_lookup(
     session_factory: Callable[[], Session],
     client: ParceloClient,
@@ -231,23 +302,27 @@ async def execute_batch_lookup(
             f"At most {MAX_LOOKUP_BATCH_SIZE} job_shipment_ids per batch lookup"
         )
 
-    # 1. Short read transaction: load targets and deduplicate tracking numbers.
-    requested_targets: list[tuple[uuid.UUID, uuid.UUID, str]] = []
-    seen_tn: set[str] = set()
-    with session_factory() as db:
-        rows = db.scalars(
-            select(JobShipment).where(JobShipment.id.in_(job_shipment_ids))
-        ).all()
-        by_id = {js.id: js for js in rows}
-        for js_id in job_shipment_ids:
-            js = by_id.get(js_id)
-            if js is None:
-                continue
-            tn = js.normalized_tracking_number
-            if tn in seen_tn:
-                continue
-            seen_tn.add(tn)
-            requested_targets.append((js.id, js.job_id, tn))
+    # 1. Short read transaction (offloaded to threadpool): load targets and deduplicate tracking numbers.
+    def _load_targets() -> tuple[list[tuple[uuid.UUID, uuid.UUID, str]], set[str]]:
+        targets: list[tuple[uuid.UUID, uuid.UUID, str]] = []
+        seen: set[str] = set()
+        with session_factory() as db:
+            rows = db.scalars(
+                select(JobShipment).where(JobShipment.id.in_(job_shipment_ids))
+            ).all()
+            by_id = {js.id: js for js in rows}
+            for js_id in job_shipment_ids:
+                js = by_id.get(js_id)
+                if js is None:
+                    continue
+                tn = js.normalized_tracking_number
+                if tn in seen:
+                    continue
+                seen.add(tn)
+                targets.append((js.id, js.job_id, tn))
+        return targets, seen
+
+    requested_targets, seen_tn = await asyncio.to_thread(_load_targets)
 
     if not requested_targets:
         raise ValueError("No matching JobShipment records found for job_shipment_ids")
@@ -263,9 +338,14 @@ async def execute_batch_lookup(
         )
     except ParceloError as exc:
         if exc.log_record is not None:
-            with session_factory() as db:
-                _persist_request_log(db, exc.log_record)
-                db.commit()
+            log_rec = exc.log_record
+
+            def _log_err() -> None:
+                with session_factory() as db:
+                    _persist_request_log(db, log_rec)
+                    db.commit()
+
+            await asyncio.to_thread(_log_err)
         raise
 
     # 3. Map response items by tracking_number and detect unexpected entries.
@@ -278,113 +358,161 @@ async def execute_batch_lookup(
         if item.tracking_number not in response_by_tn:
             response_by_tn[item.tracking_number] = item
 
-    # 4. Short write transaction: persist ApiRequestLog, Shipment, JobShipment, JobRow.
-    item_results: list[BatchLookupItemResult] = []
-    found_count = 0
-    not_found_count = 0
-    retryable_count = 0
-    invalid_count = 0
+    # 4. Short write transaction (offloaded to threadpool): persist ApiRequestLog, Shipment, JobShipment, JobRow.
+    def _persist_lookup_results() -> BatchLookupExecutionResult:
+        item_results: list[BatchLookupItemResult] = []
+        found_count = 0
+        not_found_count = 0
+        retryable_count = 0
+        invalid_count = 0
+        not_found_deltas: dict[uuid.UUID, int] = {}
+        failed_deltas: dict[uuid.UUID, int] = {}
+        found_pending: list[tuple[uuid.UUID, str, ParceloShipment]] = []
 
-    with session_factory() as db:
-        _persist_request_log(db, response.log_record)
+        with session_factory() as db:
+            _persist_request_log(db, response.log_record)
 
-        for js_id, job_id, tn in requested_targets:
-            matched = response_by_tn.get(tn)
+            for js_id, job_id, tn in requested_targets:
+                matched = response_by_tn.get(tn)
 
-            if matched is None:
+                if matched is None:
+                    retryable_count += 1
+                    item_results.append(
+                        BatchLookupItemResult(
+                            job_shipment_id=js_id,
+                            tracking_number=tn,
+                            outcome=LookupItemOutcome.RETRYABLE,
+                            error="missing_from_response",
+                        )
+                    )
+                    continue
+
+                if matched.error == "temporarily_unavailable":
+                    retryable_count += 1
+                    item_results.append(
+                        BatchLookupItemResult(
+                            job_shipment_id=js_id,
+                            tracking_number=tn,
+                            outcome=LookupItemOutcome.RETRYABLE,
+                            error=matched.error,
+                        )
+                    )
+                    continue
+
+                if matched.error == "invalid_tracking_number":
+                    invalid_count += 1
+                    db.execute(
+                        update(JobShipment)
+                        .where(JobShipment.id == js_id)
+                        .values(
+                            lookup_status=LookupStatus.FAILED.value,
+                            events_status=EnrichmentStepStatus.SKIPPED.value,
+                            address_status=EnrichmentStepStatus.SKIPPED.value,
+                            overall_status=ProcessingStatus.FAILED.value,
+                        )
+                    )
+                    row_res = db.execute(
+                        update(JobRow)
+                        .where(
+                            JobRow.job_id == job_id,
+                            JobRow.job_shipment_id == js_id,
+                            JobRow.processing_status.in_(
+                                [
+                                    ProcessingStatus.PENDING.value,
+                                    ProcessingStatus.PROCESSING.value,
+                                ]
+                            ),
+                        )
+                        .values(
+                            processing_status=ProcessingStatus.FAILED.value,
+                            error="invalid_tracking_number",
+                        )
+                    )
+                    failed_deltas[job_id] = failed_deltas.get(job_id, 0) + int(
+                        row_res.rowcount or 0
+                    )
+                    item_results.append(
+                        BatchLookupItemResult(
+                            job_shipment_id=js_id,
+                            tracking_number=tn,
+                            outcome=LookupItemOutcome.INVALID,
+                            error=matched.error,
+                        )
+                    )
+                    continue
+
+                if matched.found is False:
+                    not_found_count += 1
+                    db.execute(
+                        update(JobShipment)
+                        .where(JobShipment.id == js_id)
+                        .values(
+                            lookup_status=LookupStatus.COMPLETED.value,
+                            events_status=EnrichmentStepStatus.SKIPPED.value,
+                            address_status=EnrichmentStepStatus.SKIPPED.value,
+                            overall_status=ProcessingStatus.NOT_FOUND.value,
+                        )
+                    )
+                    row_res = db.execute(
+                        update(JobRow)
+                        .where(
+                            JobRow.job_id == job_id,
+                            JobRow.job_shipment_id == js_id,
+                            JobRow.processing_status.in_(
+                                [
+                                    ProcessingStatus.PENDING.value,
+                                    ProcessingStatus.PROCESSING.value,
+                                ]
+                            ),
+                        )
+                        .values(processing_status=ProcessingStatus.NOT_FOUND.value)
+                    )
+                    not_found_deltas[job_id] = not_found_deltas.get(job_id, 0) + int(
+                        row_res.rowcount or 0
+                    )
+                    item_results.append(
+                        BatchLookupItemResult(
+                            job_shipment_id=js_id,
+                            tracking_number=tn,
+                            outcome=LookupItemOutcome.NOT_FOUND,
+                        )
+                    )
+                    continue
+
+                if matched.found is True and matched.shipment is not None:
+                    found_count += 1
+                    found_pending.append((js_id, tn, matched.shipment))
+                    continue
+
+                # Unexpected/incomplete item payload -> treat as retryable without failing batch.
                 retryable_count += 1
                 item_results.append(
                     BatchLookupItemResult(
                         job_shipment_id=js_id,
                         tracking_number=tn,
                         outcome=LookupItemOutcome.RETRYABLE,
-                        error="missing_from_response",
+                        error="incomplete_response_item",
                     )
                 )
-                continue
 
-            if matched.error == "temporarily_unavailable":
-                retryable_count += 1
-                item_results.append(
-                    BatchLookupItemResult(
-                        job_shipment_id=js_id,
-                        tracking_number=tn,
-                        outcome=LookupItemOutcome.RETRYABLE,
-                        error=matched.error,
-                    )
+            if found_pending:
+                canonical_by_pid = _bulk_upsert_canonical_shipments(
+                    db, [sh for _, _, sh in found_pending]
                 )
-                continue
-
-            if matched.error == "invalid_tracking_number":
-                invalid_count += 1
+                js_update_rows = [
+                    (js_id, canonical_by_pid[sh.id])
+                    for js_id, _, sh in found_pending
+                ]
+                v = values(
+                    column("js_id", PgUUID(as_uuid=True)),
+                    column("canonical_id", PgUUID(as_uuid=True)),
+                    name="js_found_updates",
+                ).data(js_update_rows)
                 db.execute(
                     update(JobShipment)
-                    .where(JobShipment.id == js_id)
+                    .where(JobShipment.id == v.c.js_id)
                     .values(
-                        lookup_status=LookupStatus.FAILED.value,
-                        events_status=EnrichmentStepStatus.SKIPPED.value,
-                        address_status=EnrichmentStepStatus.SKIPPED.value,
-                        overall_status=ProcessingStatus.FAILED.value,
-                    )
-                )
-                db.execute(
-                    update(JobRow)
-                    .where(
-                        JobRow.job_id == job_id,
-                        JobRow.job_shipment_id == js_id,
-                    )
-                    .values(
-                        processing_status=ProcessingStatus.FAILED.value,
-                        error="invalid_tracking_number",
-                    )
-                )
-                item_results.append(
-                    BatchLookupItemResult(
-                        job_shipment_id=js_id,
-                        tracking_number=tn,
-                        outcome=LookupItemOutcome.INVALID,
-                        error=matched.error,
-                    )
-                )
-                continue
-
-            if matched.found is False:
-                not_found_count += 1
-                db.execute(
-                    update(JobShipment)
-                    .where(JobShipment.id == js_id)
-                    .values(
-                        lookup_status=LookupStatus.COMPLETED.value,
-                        events_status=EnrichmentStepStatus.SKIPPED.value,
-                        address_status=EnrichmentStepStatus.SKIPPED.value,
-                        overall_status=ProcessingStatus.NOT_FOUND.value,
-                    )
-                )
-                db.execute(
-                    update(JobRow)
-                    .where(
-                        JobRow.job_id == job_id,
-                        JobRow.job_shipment_id == js_id,
-                    )
-                    .values(processing_status=ProcessingStatus.NOT_FOUND.value)
-                )
-                item_results.append(
-                    BatchLookupItemResult(
-                        job_shipment_id=js_id,
-                        tracking_number=tn,
-                        outcome=LookupItemOutcome.NOT_FOUND,
-                    )
-                )
-                continue
-
-            if matched.found is True and matched.shipment is not None:
-                found_count += 1
-                canonical_id = _upsert_canonical_shipment(db, matched.shipment)
-                db.execute(
-                    update(JobShipment)
-                    .where(JobShipment.id == js_id)
-                    .values(
-                        shipment_id=canonical_id,
+                        shipment_id=v.c.canonical_id,
                         lookup_status=LookupStatus.COMPLETED.value,
                         overall_status=case(
                             (
@@ -396,41 +524,36 @@ async def execute_batch_lookup(
                         ),
                     )
                 )
-                item_results.append(
-                    BatchLookupItemResult(
-                        job_shipment_id=js_id,
-                        tracking_number=tn,
-                        outcome=LookupItemOutcome.FOUND,
-                        shipment_id=canonical_id,
-                        parcelo_shipment_id=matched.shipment.id,
-                        shipment=matched.shipment,
+                for js_id, tn, sh in found_pending:
+                    item_results.append(
+                        BatchLookupItemResult(
+                            job_shipment_id=js_id,
+                            tracking_number=tn,
+                            outcome=LookupItemOutcome.FOUND,
+                            shipment_id=canonical_by_pid[sh.id],
+                            parcelo_shipment_id=sh.id,
+                            shipment=sh,
+                        )
                     )
-                )
-                continue
 
-            # Unexpected/incomplete item payload -> treat as retryable without failing batch.
-            retryable_count += 1
-            item_results.append(
-                BatchLookupItemResult(
-                    job_shipment_id=js_id,
-                    tracking_number=tn,
-                    outcome=LookupItemOutcome.RETRYABLE,
-                    error="incomplete_response_item",
-                )
-            )
+            _reconcile_job_counters(db, not_found_deltas, failed_deltas)
+            db.commit()
 
-        affected_job_ids = {job_id for _, job_id, _ in requested_targets}
-        _reconcile_job_counters(db, affected_job_ids)
-        db.commit()
+        terminal_rows_transitioned = sum(not_found_deltas.values()) + sum(
+            failed_deltas.values()
+        )
 
-    return BatchLookupExecutionResult(
-        requested_count=len(requested_targets),
-        found_count=found_count,
-        not_found_count=not_found_count,
-        retryable_count=retryable_count,
-        invalid_count=invalid_count,
-        unexpected_tracking_numbers=unexpected,
-        items=item_results,
-        log_record=response.log_record,
-        rate_limit=response.rate_limit,
-    )
+        return BatchLookupExecutionResult(
+            requested_count=len(requested_targets),
+            found_count=found_count,
+            not_found_count=not_found_count,
+            retryable_count=retryable_count,
+            invalid_count=invalid_count,
+            unexpected_tracking_numbers=unexpected,
+            items=item_results,
+            log_record=response.log_record,
+            rate_limit=response.rate_limit,
+            terminal_rows_transitioned=terminal_rows_transitioned,
+        )
+
+    return await asyncio.to_thread(_persist_lookup_results)

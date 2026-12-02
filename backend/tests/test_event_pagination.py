@@ -14,6 +14,7 @@ from app.models import (
     ProcessingTask,
     Shipment,
     ShipmentEvent,
+    TaskStatus,
     TaskType,
 )
 from app.services.event_pagination import (
@@ -81,6 +82,8 @@ def test_multi_page_pagination_persists_events_aggregates_and_task_checkpoint(
             job_id=job_id,
             job_shipment_id=js_id,
             task_type=TaskType.EVENTS_PAGE.value,
+            status=TaskStatus.RUNNING.value,
+            locked_by="test-event-pagination-isolated",
         )
         db.add(task)
         db.commit()

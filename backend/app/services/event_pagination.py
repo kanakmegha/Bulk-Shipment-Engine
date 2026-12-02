@@ -74,15 +74,55 @@ def _persist_request_log(db: Session, record: RequestLogRecord) -> None:
     )
 
 
-def _refresh_shipment_event_aggregates(db: Session, shipment_id: uuid.UUID) -> None:
-    """Recompute canonical Shipment event_count and latest_event_* from persisted events."""
-    total_events = int(
-        db.scalar(
-            select(func.count(ShipmentEvent.id)).where(
-                ShipmentEvent.shipment_id == shipment_id
+def _lock_shipment_row(db: Session, shipment_id: uuid.UUID) -> None:
+    """Acquire a row-level FOR UPDATE lock on the canonical Shipment row.
+
+    Serializes event inserts and aggregate refreshes for the same canonical
+    shipment without blocking concurrent processing of different shipments.
+    """
+    db.execute(
+        select(Shipment.id).where(Shipment.id == shipment_id).with_for_update()
+    ).first()
+
+
+def _refresh_shipment_event_aggregates(
+    db: Session,
+    shipment_id: uuid.UUID,
+    *,
+    already_locked: bool = False,
+) -> None:
+    """Recompute canonical Shipment event_count and latest_event_* from persisted events.
+
+    Acquires a row-level FOR UPDATE lock on the canonical Shipment row (unless
+    ``already_locked=True``) before updating aggregates in a single atomic CTE.
+    """
+    if not already_locked:
+        _lock_shipment_row(db, shipment_id)
+    db.execute(
+        text(
+            """
+            WITH agg AS (
+                SELECT
+                    COUNT(id) OVER() AS total_events,
+                    occurred_at,
+                    description,
+                    location
+                FROM shipment_events
+                WHERE shipment_id = :sid
+                ORDER BY occurred_at DESC, upstream_event_id DESC
+                LIMIT 1
             )
-        )
-        or 0
+            UPDATE shipments
+            SET
+                event_count = COALESCE((SELECT total_events FROM agg), 0),
+                latest_event_at = (SELECT occurred_at FROM agg),
+                latest_event_description = (SELECT description FROM agg),
+                latest_event_location = (SELECT location FROM agg),
+                updated_at = :now
+            WHERE id = :sid
+            """
+        ),
+        {"sid": shipment_id, "now": datetime.now(timezone.utc)},
     )
     latest = db.scalars(
         select(ShipmentEvent)

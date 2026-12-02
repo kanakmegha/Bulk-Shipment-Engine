@@ -312,10 +312,18 @@ class ParceloClient:
     ) -> ParceloResponse[T]:
         request_ts = datetime.now(timezone.utc)
         started = time.perf_counter()
+        trace_times: dict[str, float] = {}
+
+        async def _trace(event_name: str, info: dict[str, Any]) -> None:
+            trace_times[event_name] = time.perf_counter()
 
         try:
             response = await self._client.request(
-                method, endpoint, params=params, json=json_body
+                method,
+                endpoint,
+                params=params,
+                json=json_body,
+                extensions={"trace": _trace},
             )
         except httpx.TimeoutException as exc:
             duration_ms = int((time.perf_counter() - started) * 1000)
@@ -360,9 +368,63 @@ class ParceloClient:
                 log_record=record,
             ) from exc
 
-        duration_ms = int((time.perf_counter() - started) * 1000)
+        t_after_http = time.perf_counter()
+        duration_ms = int((t_after_http - started) * 1000)
+
+        def _log_http_trace(status_code: int | None, parse_end: float) -> None:
+            reused = "connection.connect_tcp.started" not in trace_times
+            c_start = trace_times.get("connection.connect_tcp.started")
+            c_end = trace_times.get("connection.connect_tcp.complete")
+            sh_start = trace_times.get("http11.send_request_headers.started")
+            sh_end = trace_times.get("http11.send_request_headers.complete")
+            sb_end = trace_times.get("http11.send_request_body.complete")
+            rh_start = trace_times.get("http11.receive_response_headers.started")
+            rh_end = trace_times.get("http11.receive_response_headers.complete")
+            rb_start = trace_times.get("http11.receive_response_body.started")
+            rb_end = trace_times.get("http11.receive_response_body.complete")
+
+            first_net = c_start if c_start is not None else sh_start
+            pool_ms = ((first_net - started) * 1000.0) if first_net is not None else 0.0
+            connect_ms = (
+                ((c_end - c_start) * 1000.0)
+                if (c_start is not None and c_end is not None)
+                else 0.0
+            )
+            send_end = sb_end if sb_end is not None else sh_end
+            send_ms = (
+                ((send_end - sh_start) * 1000.0)
+                if (sh_start is not None and send_end is not None)
+                else 0.0
+            )
+            server_ms = (
+                ((rh_end - rh_start) * 1000.0)
+                if (rh_start is not None and rh_end is not None)
+                else 0.0
+            )
+            body_ms = (
+                ((rb_end - rb_start) * 1000.0)
+                if (rb_start is not None and rb_end is not None)
+                else 0.0
+            )
+            parse_ms = max(0.0, (parse_end - t_after_http) * 1000.0)
+            total_ms = (parse_end - started) * 1000.0
+            logger.info(
+                "HttpTrace op=%s status=%s reused=%s pool_ms=%.2f connect_ms=%.2f "
+                "send_ms=%.2f server_ms=%.2f body_ms=%.2f parse_ms=%.2f total_ms=%.2f",
+                operation,
+                status_code,
+                reused,
+                pool_ms,
+                connect_ms,
+                send_ms,
+                server_ms,
+                body_ms,
+                parse_ms,
+                total_ms,
+            )
 
         if response.status_code != 200:
+            _log_http_trace(response.status_code, t_after_http)
             raise self._classify_http_error(
                 response,
                 operation=operation,
@@ -425,6 +487,8 @@ class ParceloClient:
                 log_record=record,
             ) from exc
 
+        t_parsed = time.perf_counter()
+        _log_http_trace(response.status_code, t_parsed)
         record = RequestLogRecord(
             endpoint=endpoint,
             attempt_number=attempt_number,
