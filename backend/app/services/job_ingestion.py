@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.models import Job, JobRow, JobShipment, JobStatus, ProcessingStatus
 from app.services.csv_parser import CSVParseError, RowStatus, iter_parsed_csv_rows
+from app.services.task_scheduler import schedule_job_lookup_tasks
 
 
 class UploadTooLargeError(ValueError):
@@ -51,13 +52,61 @@ def _flush_chunk(
     pending_shipments: list[dict],
     pending_rows: list[dict],
 ) -> None:
-    """Bulk-insert one bounded chunk of shipments followed by rows."""
-    if pending_shipments:
-        db.execute(insert(JobShipment), pending_shipments)
-        pending_shipments.clear()
-    if pending_rows:
-        db.execute(insert(JobRow), pending_rows)
-        pending_rows.clear()
+    """Bulk-insert one bounded chunk of shipments followed by rows.
+
+    Uses PostgreSQL ``COPY ... FROM STDIN`` over the active SQLAlchemy
+    transaction's psycopg connection for high-throughput bulk loading while
+    preserving full ACID atomicity, constraints, and rollback safety.
+    """
+    if not pending_shipments and not pending_rows:
+        return
+
+    raw_conn = db.connection().connection.dbapi_connection
+    cursor_factory = getattr(raw_conn, "cursor", None)
+    use_copy = False
+    if callable(cursor_factory):
+        with raw_conn.cursor() as cur:
+            if hasattr(cur, "copy"):
+                use_copy = True
+                if pending_shipments:
+                    with cur.copy(
+                        "COPY job_shipments (id, job_id, normalized_tracking_number) FROM STDIN"
+                    ) as copy:
+                        for s in pending_shipments:
+                            copy.write_row(
+                                (s["id"], s["job_id"], s["normalized_tracking_number"])
+                            )
+                    pending_shipments.clear()
+                if pending_rows:
+                    with cur.copy(
+                        "COPY job_rows (id, job_id, row_index, raw_tracking_number, "
+                        "normalized_tracking_number, order_id, parse_status, "
+                        "processing_status, error, job_shipment_id) FROM STDIN"
+                    ) as copy:
+                        for r in pending_rows:
+                            copy.write_row(
+                                (
+                                    r["id"],
+                                    r["job_id"],
+                                    r["row_index"],
+                                    r["raw_tracking_number"],
+                                    r["normalized_tracking_number"],
+                                    r["order_id"],
+                                    r["parse_status"],
+                                    r["processing_status"],
+                                    r["error"],
+                                    r["job_shipment_id"],
+                                )
+                            )
+                    pending_rows.clear()
+
+    if not use_copy:
+        if pending_shipments:
+            db.execute(insert(JobShipment), pending_shipments)
+            pending_shipments.clear()
+        if pending_rows:
+            db.execute(insert(JobRow), pending_rows)
+            pending_rows.clear()
 
 
 def ingest_csv_job(
@@ -164,6 +213,8 @@ def ingest_csv_job(
         if failed_rows == total_rows:
             job.status = JobStatus.DONE.value
             job.completed_at = datetime.now(timezone.utc)
+        else:
+            schedule_job_lookup_tasks(db, job.id)
 
         db.commit()
         db.refresh(job)

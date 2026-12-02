@@ -83,6 +83,10 @@ class ProcessingTask(Base):
             name="ck_processing_tasks_records_fetched_non_negative",
         ),
         CheckConstraint(
+            "cursor_restart_count >= 0",
+            name="ck_processing_tasks_cursor_restart_count_non_negative",
+        ),
+        CheckConstraint(
             "task_type != 'events_page' OR job_shipment_id IS NOT NULL",
             name="ck_processing_tasks_events_page_requires_shipment",
         ),
@@ -161,6 +165,9 @@ class ProcessingTask(Base):
     )
     last_page_fetched_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
+    )
+    cursor_restart_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
     )
 
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)

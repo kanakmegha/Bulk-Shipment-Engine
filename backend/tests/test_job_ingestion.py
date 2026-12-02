@@ -318,3 +318,268 @@ def test_50k_row_ingestion_bounded_memory(created_job_ids: list[uuid.UUID]) -> N
     rss_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
     assert peak_traced_mb < 60.0, f"Peak traced memory too high: {peak_traced_mb:.2f} MB"
     assert rss_mb < 256.0, f"Process RSS exceeded 256 MB target: {rss_mb:.2f} MB"
+
+
+# ---------------------------------------------------------------------------
+# Phase 4: Stage-level performance instrumentation (diagnostic only)
+# ---------------------------------------------------------------------------
+
+def _run_instrumented_50k_ingestion(*, enable_tracemalloc: bool) -> dict[str, object]:
+    """Run 50,000-row ingestion with non-overlapping stage-level timing."""
+    from collections import Counter
+    import json
+    from sqlalchemy import event, insert as sa_insert
+    from app.database.session import engine
+    import app.services.job_ingestion as job_ingestion_mod
+
+    metrics: dict[str, float] = {
+        "csv_read_s": 0.0,
+        "parse_norm_s": 0.0,
+        "dedup_chunk_prep_s": 0.0,
+        "job_shipment_insert_s": 0.0,
+        "job_row_insert_s": 0.0,
+        "commit_s": 0.0,
+        "total_ingestion_s": 0.0,
+        "cleanup_s": 0.0,
+        "mem_measure_s": 0.0,
+    }
+    sql_counts: Counter[str] = Counter()
+    sql_executemany_counts: Counter[str] = Counter()
+    shipment_batch_sizes: list[int] = []
+    row_batch_sizes: list[int] = []
+
+    class _InstrumentedSyntheticStream(io.RawIOBase):
+        def __init__(self, n: int) -> None:
+            self._gen = self._make(n)
+            self._buf = b""
+
+        @staticmethod
+        def _make(n: int):
+            yield b"tracking_number,order_id\n"
+            for i in range(n):
+                yield f"PX{i:010d},ORD-{i}\n".encode("ascii")
+
+        def readable(self) -> bool:
+            return True
+
+        def read(self, size: int = -1) -> bytes:
+            t0 = time.perf_counter()
+            if not self._buf:
+                try:
+                    self._buf = next(self._gen)
+                except StopIteration:
+                    metrics["csv_read_s"] += time.perf_counter() - t0
+                    return b""
+            if size is None or size < 0:
+                out, self._buf = self._buf, b""
+            else:
+                out, self._buf = self._buf[:size], self._buf[size:]
+            metrics["csv_read_s"] += time.perf_counter() - t0
+            return out
+
+    flush_time_in_interval = 0.0
+
+    def _instrumented_flush_chunk(db, pending_shipments, pending_rows):
+        nonlocal flush_time_in_interval
+        if pending_shipments:
+            shipment_batch_sizes.append(len(pending_shipments))
+            t0 = time.perf_counter()
+            db.execute(sa_insert(JobShipment), pending_shipments)
+            pending_shipments.clear()
+            dt = time.perf_counter() - t0
+            metrics["job_shipment_insert_s"] += dt
+            flush_time_in_interval += dt
+        if pending_rows:
+            row_batch_sizes.append(len(pending_rows))
+            t0 = time.perf_counter()
+            db.execute(sa_insert(JobRow), pending_rows)
+            pending_rows.clear()
+            dt = time.perf_counter() - t0
+            metrics["job_row_insert_s"] += dt
+            flush_time_in_interval += dt
+
+    orig_iter_parsed = job_ingestion_mod.iter_parsed_csv_rows
+
+    def _instrumented_iter_parsed(source):
+        nonlocal flush_time_in_interval
+        it = orig_iter_parsed(source)
+        last_yield_end: float | None = None
+        while True:
+            t_loop_resume = time.perf_counter()
+            if last_yield_end is not None:
+                # Time spent in caller loop body (dedup + chunk prep) minus any _flush_chunk time
+                body_dt = (t_loop_resume - last_yield_end) - flush_time_in_interval
+                if body_dt > 0:
+                    metrics["dedup_chunk_prep_s"] += body_dt
+                flush_time_in_interval = 0.0
+
+            csv_read_before = metrics["csv_read_s"]
+            t_next_start = time.perf_counter()
+            try:
+                row = next(it)
+            except StopIteration:
+                parse_dt = (time.perf_counter() - t_next_start) - (
+                    metrics["csv_read_s"] - csv_read_before
+                )
+                if parse_dt > 0:
+                    metrics["parse_norm_s"] += parse_dt
+                break
+            parse_dt = (time.perf_counter() - t_next_start) - (
+                metrics["csv_read_s"] - csv_read_before
+            )
+            if parse_dt > 0:
+                metrics["parse_norm_s"] += parse_dt
+
+            last_yield_end = time.perf_counter()
+            yield row
+
+    def _before_cursor_execute(conn, cursor, statement, parameters, context, executemany):
+        stmt = " ".join(statement.strip().split())
+        prefix = " ".join(stmt.split()[:3]).upper()
+        sql_counts[prefix] += 1
+        if executemany:
+            sql_executemany_counts[prefix] += 1
+
+    event.listen(engine, "before_cursor_execute", _before_cursor_execute)
+
+    current_traced_bytes = 0
+    peak_traced_bytes = 0
+    job_id: uuid.UUID | None = None
+
+    try:
+        if enable_tracemalloc:
+            tm0 = time.perf_counter()
+            tracemalloc.start()
+            metrics["mem_measure_s"] += time.perf_counter() - tm0
+
+        with SessionLocal() as db:
+            orig_commit = db.commit
+
+            def _instrumented_commit():
+                t0 = time.perf_counter()
+                orig_commit()
+                metrics["commit_s"] += time.perf_counter() - t0
+
+            with (
+                patch.object(job_ingestion_mod, "_flush_chunk", _instrumented_flush_chunk),
+                patch.object(job_ingestion_mod, "iter_parsed_csv_rows", _instrumented_iter_parsed),
+                patch.object(db, "commit", _instrumented_commit),
+            ):
+                t_total = time.perf_counter()
+                job, unique_count = ingest_csv_job(
+                    db,
+                    "stress_50k_diag.csv",
+                    _InstrumentedSyntheticStream(50_000),  # type: ignore[arg-type]
+                    max_upload_bytes=50 * 1024 * 1024,
+                    batch_size=1000,
+                )
+                metrics["total_ingestion_s"] = time.perf_counter() - t_total
+                job_id = job.id
+
+        if enable_tracemalloc:
+            tm1 = time.perf_counter()
+            current_traced_bytes, peak_traced_bytes = tracemalloc.get_traced_memory()
+            tracemalloc.stop()
+            metrics["mem_measure_s"] += time.perf_counter() - tm1
+    finally:
+        event.remove(engine, "before_cursor_execute", _before_cursor_execute)
+        if enable_tracemalloc and tracemalloc.is_tracing():
+            tracemalloc.stop()
+
+    assert job.total_rows == 50_000
+    assert unique_count == 50_000
+
+    rss_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
+    if enable_tracemalloc:
+        peak_traced_mb = peak_traced_bytes / (1024 * 1024)
+        assert peak_traced_mb < 60.0, f"Peak traced memory too high: {peak_traced_mb:.2f} MB"
+        assert rss_mb < 256.0, f"Process RSS exceeded 256 MB target: {rss_mb:.2f} MB"
+
+    t_clean = time.perf_counter()
+    if job_id is not None:
+        _cleanup_jobs([job_id])
+    metrics["cleanup_s"] = time.perf_counter() - t_clean
+
+    result = {
+        "metrics": {k: round(v, 4) for k, v in metrics.items()},
+        "sql_counts": dict(sql_counts),
+        "sql_executemany_counts": dict(sql_executemany_counts),
+        "shipment_batches": len(shipment_batch_sizes),
+        "shipment_rows_per_batch": sorted(set(shipment_batch_sizes)),
+        "row_batches": len(row_batch_sizes),
+        "row_rows_per_batch": sorted(set(row_batch_sizes)),
+        "tracemalloc_current_mb": round(current_traced_bytes / (1024 * 1024), 4)
+        if enable_tracemalloc
+        else None,
+        "tracemalloc_peak_mb": round(peak_traced_bytes / (1024 * 1024), 4)
+        if enable_tracemalloc
+        else None,
+        "rss_mb": round(rss_mb, 4),
+    }
+    print("\nDIAG_RESULT_JSON=" + json.dumps(result, sort_keys=True))
+    return result
+
+
+def test_50k_ingestion_diag_experiment_a() -> None:
+    """Experiment A: 50K unique synthetic rows, tracemalloc disabled."""
+    _run_instrumented_50k_ingestion(enable_tracemalloc=False)
+
+
+def test_50k_ingestion_diag_experiment_b() -> None:
+    """Experiment B: 50K unique synthetic rows, tracemalloc enabled + memory assertions."""
+    _run_instrumented_50k_ingestion(enable_tracemalloc=True)
+
+
+def test_50k_ingestion_diag_experiment_c() -> None:
+    """Experiment C: Isolated cleanup timing on a dedicated 50K diagnostic job."""
+    import json
+
+    class _SyntheticStreamC(io.RawIOBase):
+        def __init__(self, n: int) -> None:
+            self._gen = self._make(n)
+            self._buf = b""
+
+        @staticmethod
+        def _make(n: int):
+            yield b"tracking_number,order_id\n"
+            for i in range(n):
+                yield f"PX{i:010d},ORD-{i}\n".encode("ascii")
+
+        def readable(self) -> bool:
+            return True
+
+        def read(self, size: int = -1) -> bytes:
+            if not self._buf:
+                try:
+                    self._buf = next(self._gen)
+                except StopIteration:
+                    return b""
+            if size is None or size < 0:
+                out, self._buf = self._buf, b""
+                return out
+            out, self._buf = self._buf[:size], self._buf[size:]
+            return out
+
+    t_setup = time.perf_counter()
+    with SessionLocal() as db:
+        job, unique_count = ingest_csv_job(
+            db,
+            "stress_50k_diag_c.csv",
+            _SyntheticStreamC(50_000),  # type: ignore[arg-type]
+            max_upload_bytes=50 * 1024 * 1024,
+            batch_size=1000,
+        )
+        job_id = job.id
+    setup_s = time.perf_counter() - t_setup
+    assert job.total_rows == 50_000
+    assert unique_count == 50_000
+
+    t_clean = time.perf_counter()
+    _cleanup_jobs([job_id])
+    cleanup_s = time.perf_counter() - t_clean
+
+    result = {
+        "setup_ingestion_s": round(setup_s, 4),
+        "cleanup_s": round(cleanup_s, 4),
+    }
+    print("\nDIAG_RESULT_C_JSON=" + json.dumps(result, sort_keys=True))

@@ -12,6 +12,9 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
 
     database_url: str = "postgresql+psycopg://postgres:postgres@postgres:5432/enrichment_db"
+    db_pool_size: int = 20
+    db_max_overflow: int = 20
+    db_pool_timeout: float = 30.0
     parcelo_base_url: str = "http://parcelo:4000"
     parcelo_api_key: str = "candidate"
     parcelo_timeout_seconds: float = 3.0
@@ -23,6 +26,18 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
     max_upload_bytes: int = 10 * 1024 * 1024  # 10 MB
     ingestion_batch_size: int = 1000
+
+    worker_enabled: bool = True
+    worker_concurrency: int = 12
+    persist_worker_concurrency: int = 4
+    worker_poll_interval_seconds: float = 0.25
+    worker_lease_seconds: float = 60.0
+    worker_max_attempts: int = 5
+    worker_recovery_interval_seconds: float = 10.0
+    # Parcelo event cursors expire after 60s; proactively restart at 50s.
+    event_cursor_max_age_seconds: float = 50.0
+    event_cursor_max_restarts: int = 3
+    rate_limit_mode: str = "local"
 
     model_config = SettingsConfigDict(
         env_file=".env",
