@@ -122,3 +122,36 @@ Alembic (`backend/alembic/env.py`) loads `DATABASE_URL` from `app.core.config.ge
 2. `0002_enrichment_and_queue` — `shipments`, `shipment_events`, `address_validations`, `processing_tasks`, `processing_task_items`, `rate_limit_state`, `api_request_logs`, plus `job_shipments` links
 3. `0003_concurrency_batch_limits` — `'global'` row in `rate_limit_state`, `in_flight_count <= max_concurrency`, and address batch index `< 10`
 4. `0004_harden_reservations_tasks` — `in_flight_reservations`, `UNIQUE(task_id, item_index)`, `events_page` shipment check & active uniqueness, and removal of fixed-window 429 columns
+
+
+---
+
+## Implemented Architecture Update (2026-12-02 Development Freeze)
+
+The current backend implements the following pipeline on top of the 11-table PostgreSQL schema (`0001`–`0006` migrations, `synchronous_commit=on`):
+
+```text
+PostgreSQL (processing_tasks, FOR UPDATE SKIP LOCKED)
+   │  claim_tasks_batch() — ROW_NUMBER() water-filling fair-share (max 12/batch)
+   ▼
+WorkerPool._dispatcher_loop() ──► dispatch_queue (maxsize=20, refill <= 8)
+   │                                  ▲
+   │                                  │ continuation_queue (page N+1 ONLY after page N commits)
+   ▼                                  │
+12× Async HTTP Workers                │
+   ├── Shared ParceloClient (httpx.AsyncClient, max_connections=100)
+   ├── Shared LocalParceloRateLimiter (core 50/s burst 100, validate 1.8/s burst 1, global 16)
+   ├── Stale-lease guard (drops if now >= lease_until - 5s before HTTP)
+   ├── Immediate exact-once global slot release after HTTP
+   ▼
+persist_queue (maxsize=32, backpressure pauses HTTP & dispatcher when saturated)
+   ▼
+Persistence Workers (PERSIST_WORKER_CONCURRENCY=4 default, experimental)
+   ├── Lease-fenced UPDATE processing_tasks
+   ├── UNNEST bulk INSERT INTO shipment_events ... ON CONFLICT DO NOTHING RETURNING id
+   ├── Atomic CTE aggregate refresh on final page
+   └── Durable JobShipment + JobRow transitions + deferred Job counter reconciliation
+```
+
+- **Implementation Status:** Core CSV ingestion, bulk canonical shipment upserts, `UNNEST` transactional event persistence, CTE aggregate refreshes, in-process rate limiting with durable lockout sync, terminal lease-expiry failure propagation (`reclaim_expired_leases()`), and live `JobRow` progress aggregation (`GET /jobs/{id}` and `GET /jobs/{id}/progress`) are **stable and validated**. The batch task dispatcher and separate HTTP/persistence pipeline stages are **implemented and retained as experimental** pending full multi-run scaling validation.
+- **Authoritative Benchmark & Freeze Reference:** See [`RESULTS.md`](../RESULTS.md).

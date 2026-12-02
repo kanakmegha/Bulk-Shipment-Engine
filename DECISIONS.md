@@ -83,3 +83,27 @@ This document records the architectural decisions implemented in the codebase so
 - **Problem addressed**: Prevents destructive test runs against `enrichment_db` and avoids drift from the grading mock.
 - **Alternatives & trade-offs**: Rewriting earlier migrations is simpler early on but unsafe once applied.
 - **Implemented**: Migrations `0001`–`0004` in `backend/alembic/versions/`, isolated migration tests, and untouched `parcelo-mock/`.
+
+
+---
+
+## Engineering & Performance Architecture Decisions (2026-12-02)
+
+- **API Rate Limiting and Concurrency Control (Implemented & Validated):**
+  - *Problem:* Per-request PostgreSQL token-bucket transactions added severe database contention and latency under 12-way concurrency.
+  - *Selected Approach:* In-process `LocalParceloRateLimiter` (`RATE_LIMIT_MODE=local`) enforcing `core 50/s burst 100`, `validate 1.8/s burst 1`, and `global 16`, while keeping `429`/`403` lockout state durably synchronized with PostgreSQL.
+  - *Trade-off:* Single-process coordination (supersedes the pure-PostgreSQL rate-limit hot path for single-backend deployments).
+- **Transactional Event Persistence via `UNNEST` + `RETURNING id` (Implemented & Validated):**
+  - *Problem:* Multi-row SQLAlchemy `VALUES` inserts and in-transaction Pydantic JSON serialization were the largest database persistence cost.
+  - *Selected Approach:* Out-of-transaction JSONB payload preparation combined with PostgreSQL `UNNEST ... ON CONFLICT (shipment_id, upstream_event_id) DO NOTHING RETURNING id`.
+  - *Trade-off:* Retains `RETURNING id` because psycopg3 returns `rowcount=-1` without it; preserves exact idempotent inserted-row counts.
+- **Bulk Shipment Lookup and Canonical Data Persistence (Implemented & Validated — Frozen Performance Reference):**
+  - *Problem:* Per-shipment `SELECT` + `INSERT` + `UPDATE` loops inside 25-item lookup batches caused 75 sequential SQL round-trips per batch.
+  - *Selected Approach:* Replaced with 3 set-based SQL statements (`_bulk_upsert_canonical_shipments()` + set-based `UPDATE job_shipments FROM (VALUES ...)`) while preserving `(tracking_number, carrier)` conflict detection.
+- **Decoupled Batch Task Dispatch and Bounded Persistence Pipeline (Implemented — Experimental):**
+  - *Problem:* Coupled per-task claiming, HTTP I/O, and synchronous DB persistence capped effective HTTP concurrency at `~5` out of `16`.
+  - *Selected Approach:* `ROW_NUMBER()` water-filling fair-share batch claiming (`claim_tasks_batch`) feeding `dispatch_queue(20)`, `12` async HTTP workers releasing global slots immediately after HTTP, and a bounded `persist_queue(32)` drained by configurable persistence workers (`PERSIST_WORKER_CONCURRENCY=4`), with `continuation_queue` dispatching page `N+1` only after page `N` commits durably.
+  - *Status:* Functional and unit/E2E tested; multi-run scaling validation across persistence worker counts (`4, 6, 8`) and `1,000`-row workloads remains incomplete.
+- **Live Job Progress and Terminal Lease-Expiry Failure Recovery (Implemented & Validated):**
+  - *Problem:* Deferred `jobs`-row counter updates caused stale live dashboard progress, and terminal lease-expiry failures on tracking-history tasks did not fail their parent `JobShipment` or `JobRow` records.
+  - *Selected Approach:* `GET /jobs/{id}` and `GET /jobs/{id}/progress` aggregate authoritative `JobRow` counts in one `GROUP BY` query for running jobs without writing to `jobs`; `reclaim_expired_leases()` atomically fails `JobShipment`/`JobRow` and finalizes the `Job` when an `events_page` task hits `lease_expired_max_attempts`.
